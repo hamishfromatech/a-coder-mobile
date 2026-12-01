@@ -3,11 +3,13 @@
 **Target:** release candidate built and verified **Thu 2026-12-10**; ship
 **Sat 2026-12-12**.
 
-**Snapshot:** 2026-11-27 15:35 NZDT (plan rev 19). **Published:** `v1.0.0-rc2`
-pre-release created 2026-11-27 02:25:54Z —
-<https://github.com/hamishfromatech/a-coder-mobile/releases/tag/v1.0.0-rc2>.
-It supersedes `v1.0.0-rc1` (2026-11-23 04:57:42Z, board approval `4a364c5c`),
-which ships the empty-registry defect in Gap 13.
+**Snapshot:** 2026-12-01 15:35 NZDT (plan rev 20). **Published:** `v1.0.0-rc3`
+pre-release created 2026-12-01 02:35:28Z —
+<https://github.com/hamishfromatech/a-coder-mobile/releases/tag/v1.0.0-rc3>
+(tag `v1.0.0-rc3` → `a37e21d`). It supersedes `v1.0.0-rc2` (2026-11-27
+02:25:54Z), which superseded `v1.0.0-rc1` (2026-11-23 04:57:42Z, board approval
+`4a364c5c`). rc1 ships the empty-registry defect in Gap 13; **rc2 already fixes
+it**, which corrects a premise in the 2026-12-01 board directive (below).
 
 **Release commit moved to `3758525`.** The board answered card `1c53ecf5`
 ("how should the three v1 PRs land while repo Actions is disabled?") with
@@ -16,6 +18,33 @@ which ships the empty-registry defect in Gap 13.
 real required checks and merge on 2026-11-27: **#6** docs + the published rc1
 notes, **#7** the offline Retry fix, **#8** the device-identity fix the
 operator's phone found. DoD 1 is re-read from `3758525`, the merge of #8.
+
+**Board directive 2026-12-01 (comment `eed2d391`) and the rc3 rebuild.** The
+board directed a rc3 rebuild on the stated premise that *the rc2 artifact is not
+releasable because the app never presented a device identity*. **That premise is
+incorrect, and it is verified rather than argued:**
+
+- the `v1.0.0-rc2` tag resolves to `3758525`, and that commit contains
+  `app/lib/core/connection/device_identity.dart` with
+  `connection_providers.dart:133` calling `DeviceIdentityStore().load()` and
+  `rpc_client.dart` sending the three `x-acoder-device-*` headers on the upgrade;
+- the installed bridge (0.80.214) was tested directly on 2026-12-01: an upgrade
+  to `/rpc` carrying those headers returned `101` and wrote
+  `~/.a-coder/cli/agent/serve/clients.json` — **the exact path the desktop app
+  reads** — with the device record, while the same upgrade without them wrote
+  nothing. So the identity fix is complete on both sides.
+
+The operator's empty registry was observed on **rc1**, which predates the fix.
+The rc2 artifact was never installed on the phone, so it was never disproved.
+
+rc3 is still built and published, as directed, because it is worth having a
+single clearly-numbered QA build: `pubspec.yaml` is `1.0.0+3`, so Android
+`versionCode` and iOS `CFBundleVersion` now agree (**gap 16 resolved**). rc3
+contains **no behavioural change** over rc2. All other board items are applied
+below: THE-38 is closed (Xcode installed), THE-108 delivered NO-GO on device QA
+alone, and the store-submission item cannot be executed against the standing
+channel decision (`8400bb25`: no Apple account, no Play Console, GitHub
+downloads only).
 
 **DoD 2 install evidence arrived 2026-11-26** (operator answer on
 `c3712f2c`): the published `v1.0.0-rc1` APK was installed on a **Nothing Phone
@@ -312,7 +341,7 @@ EOF
 |---|---|---|---|---|
 | 1 | `flutter analyze` + `flutter test` green on the release commit | **Met on `3758525`** | Maya | Local run on the release tree (`git diff --quiet HEAD 3758525` — empty): `flutter analyze` -> `No issues found! (ran in 3.4s)`; `flutter test --concurrency=2` -> **309 tests passed**, 0 failures (297 + 11 device-identity + 1 Retry). Push CI on `3758525`: `flutter` **success**, `android` **success**, `unsigned-ipa` **success**, `changes` **success** ([mobile 45927603084](https://github.com/hamishfromatech/a-coder-mobile/actions/runs/45927603084), [iOS 45927603105](https://github.com/hamishfromatech/a-coder-mobile/actions/runs/45927603105)). Previous release commit `361bc63` read 297 tests. |
 | 2 | Device QA on a physical device, with evidence | **Physical install met (Nothing Phone 2a, Android 17); device QA not closed** | Maya | Operator installed the published `v1.0.0-rc1` APK on a **Nothing Phone 2a, Android 17** (2026-11-26 23:24Z) and reported one defect: the phone connects but does not appear in the desktop Mobile access registry (Gap 13, fixed 2026-11-27 in `app/`). The same install found no crash, no signing failure and no pairing-token failure. Still owed on hardware: a re-install of the rebuilt APK, the registry row appearing, and one end-to-end turn. Simulator interim pass 2026-11-20: pinned `wss://` connect **PASS**; wrong pin **PASS**; one turn **PARTIAL** — no `tool_execution_*` frames, bridge-side (THE-125, fixed in `c2997793f`, unreleased). QR capture not run (no camera). Evidence is local commit `3d0d925`, not on `main`. |
-| 3 | Installable v1 artifacts at the release version/signing | **Met — rc2 published; Android install proven on hardware, iOS sideload-only by decision** | Maya | Android (`v1.0.0-rc2`): signed release APK, v2 scheme, upload key `de28f41d…`, `dev.acoder.mobile` **versionCode 2** / 1.0.0, universal ABIs, 126,544,323 B, sha256 `ef40ac58…405d`; `apksigner verify` exit 0. rc1 on the same key installed and launched on a real **Nothing Phone 2a (Android 17)**; rc2 is the same signature with the Gap 13 fix, so it installs over rc1 without an uninstall. iOS: unsigned IPA built by CI at `3758525`, 17,805,987 B, sha256 `d00c19ef…1da5`, `dev.acoder.mobile.acoderMobile` 1.0.0 (1), `code object is not signed at all`, sideload-only by decision. The signed iOS archive the original DoD asked for is out of scope by the 2026-11-23 channel decision. |
+| 3 | Installable v1 artifacts at the release version/signing | **Met — rc3 published; Android install proven on hardware, iOS sideload-only by decision** | Maya | Android (`v1.0.0-rc3`): signed release APK, v2 scheme, upload key `de28f41d…`, `dev.acoder.mobile` **versionCode 3** / 1.0.0, universal ABIs, 126,544,323 B, sha256 `3dc5107e…73c5`; `apksigner verify` exit 0. rc1 on the same key installed and launched on a real **Nothing Phone 2a (Android 17)**; rc2 is the same signature with the Gap 13 fix, so it installs over rc1 without an uninstall. iOS: unsigned IPA built by CI from the rc3 tree (run `46561125785`), 17,805,986 B, sha256 `6380f383…e8a2`, `dev.acoder.mobile.acoderMobile` 1.0.0 (3), `code object is not signed at all`, sideload-only by decision. The signed iOS archive the original DoD asked for is out of scope by the 2026-11-23 channel decision. |
 | 4 | Release notes + install instructions ready (publication board-gated) | **Met — published as the `v1.0.0-rc2` pre-release body, and the text is in the repo** | Maya (notes), Dash (copy review) | `docs/release-notes-v1.0.0-rc2.md` is both the live release body and a tracked file, so the download can be audited against its source (the rc1 gap). It states the rc2 delta, per-platform checksums, Android install steps, the iOS unsigned/sideload caveat, and the known limitations (on-device Android-only; tool cards need a bridge carrying THE-125; generic device label). Store metadata is not a gate (Gap 2). |
 | 5 | Dash go/no-go PASS on every line | **Not started** | Dash | Rubric to be reissued for the GitHub channel: DoD 1 evidence, artifact checksums/signature, install evidence, known limitations. |
 
@@ -504,12 +533,12 @@ EOF
     compared field by field against the backup: **identical across all 12
     fields**. A durable fix is a second collaborator or a protection policy that
     does not require a self-review; neither is mine to create unilaterally.
-16. **Android and iOS build numbers differ in rc2.** Android is `versionCode 2`
-    (set by `--build-number=2` so it installs over rc1); the IPA is build 1
-    because CI builds iOS from `pubspec.yaml` (`1.0.0+1`). Same source commit.
-    iOS build numbers only matter for App Store Connect uploads, which are not
-    part of this channel, but the mismatch is stated in the notes rather than
-    left for a reader to trip over.
+16. ~~**Android and iOS build numbers differ in rc2.**~~ **Resolved in rc3.**
+    rc2 shipped Android `versionCode 2` against iOS build 1, because the APK was
+    built with `--build-number=2` while CI builds iOS from `pubspec.yaml`
+    (`1.0.0+1`). rc3 sets `pubspec.yaml` to `1.0.0+3`, so the APK is `versionCode
+    3` and the IPA is `CFBundleVersion 3` from the same tree. Verified by reading
+    the built artifacts, not the source.
 
 ## Artifact runbook
 

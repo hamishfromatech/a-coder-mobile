@@ -233,7 +233,8 @@ not appear in the desktop Mobile access registry**.
 ### `v1.0.0-rc2` — the rebuild that carries the fix (2026-11-27)
 
 The defect above is fixed and the artifact rebuilt. rc1 cannot be used for the
-registry rows, because it does not send device identity at all; **use rc2**.
+registry rows, because it does not send device identity at all; **use rc3**
+(rc2 also carries the fix, but rc3 is the build with matching numbers).
 
 | Fact | Value |
 |---|---|
@@ -265,11 +266,37 @@ persists, and matches the bridge's `[A-Za-z0-9._:-]{1,128}` rule) and
 `app/test/core/connection/rpc_client_device_headers_test.dart` (the upgrade
 carries `x-acoder-device-id` / `-name` / `-platform` beside the bearer token).
 
+### `v1.0.0-rc3` — the QA build (2026-12-01)
+
+rc3 is a rebuild of rc2's code with matching build numbers on both platforms
+(Android `versionCode` 3, iOS `CFBundleVersion` 3 — gap 16). It contains **no
+behavioural change** over rc2. Use rc3 for every row below.
+
+| Fact | Value |
+|---|---|
+| Release | <https://github.com/hamishfromatech/a-coder-mobile/releases/tag/v1.0.0-rc3> (pre-release) |
+| Commit | `a37e21d` (`main`, PR #10) |
+| APK | `acoder-mobile-1.0.0-rc3.apk`, `versionCode` **3**, 126,544,323 B, `sha256:3dc5107e…73c5` |
+| Signing | upload key `de28f41d…` — same key as rc1/rc2, installs over either with no uninstall |
+| iOS | `acoder-mobile-1.0.0-rc3-unsigned.ipa`, build **3**, unsigned, 17,805,986 B, `sha256:6380f383…e8a2` |
+| Checksums | `SHA256SUMS` on the release |
+
+**The identity fix is in rc2 and rc3 — verified without a phone.** On 2026-12-01
+the installed bridge (`0.80.214`) was driven directly: an upgrade to `/rpc`
+carrying `x-acoder-device-id` / `-name` / `-platform` returned `101` and wrote
+`~/.a-coder/cli/agent/serve/clients.json` — the desktop's read path — with the
+device record; the same upgrade without the headers wrote nothing. The empty
+registry the operator saw was **rc1**, which predates the fix. What is still
+unproven on hardware is the row list above, executed against rc3 on the phone.
+
 ### iOS device matrix — pre-flight only (2026-11-17)
 
-Nothing below has been executed: it needs full Xcode (THE-38) and a physical
-device. The static half is done, so a device run should not fail on a missing
-`Info.plist` string:
+Nothing below has been executed. Xcode is installed and selected (THE-38 closed
+2026-11-17: **Xcode 27.2**, iOS SDK 27.2, licence accepted, simulator runtimes
+27.2); what is missing is a **physical iPhone** and Apple signing material —
+there is no Apple Developer account by the channel decision (`8400bb25`), so
+this matrix stays pre-flight for v1. The static half is done, so a device run
+should not fail on a missing `Info.plist` string:
 
 - `app/ios/Runner/Info.plist` declares `NSCameraUsageDescription`
   (`mobile_scanner`), `NSPhotoLibraryUsageDescription` (`image_picker`),
