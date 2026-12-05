@@ -19,6 +19,19 @@ import 'connection_state.dart';
 
 const _uuid = Uuid();
 
+/// How long a single WebSocket upgrade may take before it is abandoned.
+/// Without a bound, a dial to a sleeping laptop or a Wi-Fi handoff (SYN
+/// blackhole, no RST) leaves `_connecting` true and the caller's
+/// `_connectFuture` non-null for the OS TCP timeout (75s+), which stalls the
+/// whole backoff chain — the app looks permanently offline even though every
+/// later retry would have worked (THE-192).
+const _connectTimeout = Duration(seconds: 10);
+
+/// Upper bound on closing one socket during teardown. A half-open channel can
+/// take the OS TCP timeout to acknowledge a close; teardown gates the next
+/// reconnect, so it must not be able to hold it.
+const _teardownTimeout = Duration(seconds: 2);
+
 /// Error returned when the engine answers success:false.
 class CommandError implements Exception {
   final String message;
@@ -85,6 +98,12 @@ class RpcClient {
   DateTime? _lastInboundTime;
   bool _isConnected = false;
   bool _connecting = false;
+
+  /// Bumped by every dial and every teardown. A `connect()` that finishes its
+  /// upgrade after the caller has torn the connection down (or started a
+  /// newer dial) must adopt nothing and report nothing — otherwise leaving the
+  /// pairing screen mid-dial resurrects a connection nobody owns (THE-190).
+  int _connectEpoch = 0;
   ConnectionInfo _connectionState = const ConnectionInfo();
   RpcClientListener? _listener;
 
@@ -120,7 +139,12 @@ class RpcClient {
   Future<void> connect() async {
     if (_isConnected || _connecting) return;
     if (_stateController.isClosed) return;
+    final epoch = ++_connectEpoch;
     _connecting = true;
+    // This attempt's own handles, so a stale attempt can clean up after itself
+    // without touching whatever replaced it.
+    WebSocketChannel? attemptChannel;
+    HttpClient? attemptClient;
     _changeState(const ConnectionInfo(state: ConnectionState.connecting));
     try {
       final headers = <String, dynamic>{
@@ -133,11 +157,12 @@ class RpcClient {
       final uri = Uri.parse(wsUrl);
       final factory = channelFactory;
       if (factory != null) {
-        _channel = factory(uri, headers: headers);
+        attemptChannel = _channel = factory(uri, headers: headers);
       } else if (uri.scheme == 'wss' &&
           certFingerprint != null &&
           certFingerprint!.isNotEmpty) {
         final client = HttpClient();
+        attemptClient = client;
         _httpClient = client;
         // Only invoked when the chain is not publicly trusted (self-signed LAN
         // bridge). A CA-signed cert is already authenticated by the platform.
@@ -149,13 +174,21 @@ class RpcClient {
             return false;
           }
         };
-        _channel = IOWebSocketChannel.connect(uri,
+        attemptChannel = _channel = IOWebSocketChannel.connect(uri,
             headers: headers, customClient: client);
       } else {
-        _channel = IOWebSocketChannel.connect(uri, headers: headers);
+        attemptChannel = _channel =
+            IOWebSocketChannel.connect(uri, headers: headers);
       }
-      final channel = _channel!;
-      await channel.ready; // wait for open / auth handshake result
+      final channel = attemptChannel;
+      // wait for open / auth handshake result, but never forever.
+      await channel.ready.timeout(_connectTimeout);
+      if (epoch != _connectEpoch) {
+        // Torn down while the upgrade was in flight. The socket is live now
+        // but belongs to nobody: drop it and leave the state alone.
+        _abandon(channel);
+        return;
+      }
       _changeState(const ConnectionInfo(state: ConnectionState.authenticating));
       _isConnected = true;
       _startPingTimer();
@@ -175,6 +208,18 @@ class RpcClient {
       );
     } catch (e) {
       _isConnected = false;
+      // Abandon the half-open socket: a timed-out upgrade can still complete
+      // in the background, and leaving it dangling leaks a connection. Never
+      // await the close — a channel that never opened may never finish
+      // closing either, and that would re-create the stall this timeout is
+      // here to prevent.
+      final dead = attemptChannel;
+      if (identical(_channel, dead)) _channel = null;
+      _abandon(dead);
+      if (attemptClient != null && identical(_httpClient, attemptClient)) {
+        _closeHttpClient();
+      }
+      if (epoch != _connectEpoch) return;
       final msg = e.toString();
       final isAuth = _isAuthError(msg);
       _failAllPending(isAuth ? 'Auth failed' : 'Connection failed');
@@ -184,8 +229,26 @@ class RpcClient {
       ));
       _listener?.onError(isAuth ? 'Auth failed: $e' : 'Connection failed: $e');
     } finally {
-      _connecting = false;
+      // Only the current attempt owns the dial flag; a stale one must not
+      // clear it out from under a newer connect().
+      if (epoch == _connectEpoch) _connecting = false;
     }
+  }
+
+  /// Ask a channel to close without ever waiting for it.
+  ///
+  /// A socket whose upgrade never completed (a refused pinned handshake, a
+  /// timed-out dial, or a dial abandoned mid-open) accepts `sink.close()` and
+  /// can never complete it: `web_socket_channel` closes the controller that
+  /// backs the sink, and nothing is listening to it because `connect()` threw
+  /// before subscribing. Awaiting that future is the THE-190 teardown stall,
+  /// so it is bounded and dropped here instead.
+  void _abandon(WebSocketChannel? channel) {
+    if (channel == null) return;
+    unawaited(channel.sink
+        .close()
+        .timeout(_teardownTimeout)
+        .catchError((_) {}));
   }
 
   /// Close the pinned HttpClient (keeps isolate sockets from leaking across
@@ -197,21 +260,29 @@ class RpcClient {
     _httpClient = null;
   }
 
-  /// Close the connection cleanly.
+  /// Close the connection cleanly. Internal state is finalised before the
+  /// socket is awaited, so a slow close can never delay or cancel the next
+  /// reconnect attempt.
   Future<void> disconnect() async {
+    _connectEpoch++;
     _connecting = false;
-    await _subscription?.cancel();
+    _isConnected = false; // stops onDone from reporting a second close
+    final sub = _subscription;
     _subscription = null;
+    final channel = _channel;
+    _channel = null;
     _pingTimer?.cancel();
     _pingTimer = null;
     _failAllPending('Disconnected');
-    try {
-      await _channel?.sink.close();
-    } catch (_) {}
-    _channel = null;
     _closeHttpClient();
-    _isConnected = false;
     _changeState(const ConnectionInfo(state: ConnectionState.disconnected));
+    try {
+      await sub?.cancel().timeout(_teardownTimeout);
+    } catch (_) {}
+    // Never awaited: a healthy close completes in microseconds on its own,
+    // while a socket that never opened would hold the caller for the whole
+    // bound — and leaving the pairing screen must not freeze (THE-190).
+    _abandon(channel);
   }
 
   bool _isAuthError(String msg) {
@@ -425,16 +496,16 @@ class RpcClient {
 
   /// Clean up resources.
   void dispose() {
+    _connectEpoch++;
     _connecting = false;
     _subscription?.cancel();
     _subscription = null;
     _pingTimer?.cancel();
     _pingTimer = null;
     _failAllPending('Disposed');
-    try {
-      _channel?.sink.close();
-    } catch (_) {}
+    _abandon(_channel);
     _channel = null;
+    _closeHttpClient();
     _isConnected = false;
     if (!_stateController.isClosed) _stateController.close();
   }

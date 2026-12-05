@@ -33,11 +33,17 @@ class FakeBridgeServer {
   final List<String> _steering = <String>[];
 
   int get port => _server!.port;
+
+  /// The last bound port, readable while stopped (so a test can restart on
+  /// the same host + port, as `serve` does).
+  int get boundPort => _lastPort;
+  int _lastPort = 0;
   String get host => InternetAddress.loopbackIPv4.address;
   Set<WebSocket> get clients => _clients;
 
   Future<void> start({int port = 0}) async {
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+    _lastPort = _server!.port;
     _server!.listen(_handleRequest);
   }
 
@@ -45,6 +51,24 @@ class FakeBridgeServer {
     for (final ws in _clients.toList()) {
       try {
         await ws.close();
+      } catch (_) {}
+    }
+    _clients.clear();
+    await _server?.close(force: true);
+    _server = null;
+  }
+
+  /// Mirror `a-coder-cli serve` on SIGINT/SIGTERM: broadcast the
+  /// `shutting_down` bridge frame, flush it, close every socket with
+  /// 1001 "shutting down", then stop listening (serve-command.ts shutdown(),
+  /// ws-server.ts stop()). Restart afterwards with [start] on the same port.
+  Future<void> shutdownGracefully() async {
+    emit({'type': 'bridge', 'event': 'shutting_down'});
+    // Let the queued frame reach the wire before the close handshake.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    for (final ws in _clients.toList()) {
+      try {
+        await ws.close(1001, 'shutting down');
       } catch (_) {}
     }
     _clients.clear();
