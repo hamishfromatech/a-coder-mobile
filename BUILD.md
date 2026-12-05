@@ -59,8 +59,10 @@ are git-ignored; they are not part of this repository.
   huddle room (messages, working indicators, send/stop).
 - **`wss://` + certificate pinning**: `a-coder-cli serve --tls-cert/--tls-key`
   serves TLS; the QR carries `tls:true` + the SHA-256 `pin`; the app pins
-  self-signed LAN certs and shows a TLS/pinned badge per machine. mDNS TXT
-  advertises `tls=1`.
+  self-signed LAN certs and shows a TLS/pinned badge per machine. The **Manual**
+  tab carries the same two values — a *Use TLS (wss://)* switch (off by default)
+  and an optional validated certificate-pin field — so a TLS-only bridge is
+  reachable without a camera (THE-191). mDNS TXT advertises `tls=1`.
 - **Push relay**: deferred post-v1 (board scope decision, 2026-11-17); v1 is
   LAN-only. The implementable design is kept current in
   `plan/11-push-relay-spike.md`; no relay client, APNs/FCM dependency, or
@@ -352,7 +354,12 @@ re-measured by extracting that commit with `git archive` and running
 |---|---|---|
 | `BUILD.md`, before this update | 215 | the tree when this file was written, 2026-10-25; that same day's commits `230df99` and `81e282d` already measured 217 |
 | `README.md`, before this update | 244 | commit `1ac4bbd` (desktop parity), 2026-10-26 — 244 confirmed |
-| HEAD `279f08f` | **267** | current — 267 confirmed |
+| HEAD `279f08f` | 267 | the tree when this reconciliation was written |
+| HEAD `f93a3f3` + THE-191 | **315** | current, 2026-12-05 — `flutter test` printed `+315: All tests passed!` on macOS 27.2 / Flutter 3.47.5 |
+
+THE-191 added six tests (manual TLS/pin validation and three widget tests over
+the real pairing → registry path); the rest of the 267 → 315 growth came from
+on-device LFM3, cron and settings coverage landed after `279f08f`.
 
 `279f08f` closed the 244 → 267 gap (alerts, backdrop, cron run history):
 `cron_alert_test`, `notification_service_test`, `cron_run_history_test`, plus

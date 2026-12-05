@@ -11,8 +11,9 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:uuid/uuid.dart';
 import '../../../core/connection/cert_pinning.dart';
 import '../../../core/connection/host_registry.dart';
-import '../../../design/theme.dart';
+import '../../../design/components/kit.dart' show PiSwitch;
 import '../../../design/components/status_dot.dart';
+import '../../../design/theme.dart';
 import '../../local/on_device_availability.dart';
 import '../providers/pairing_providers.dart';
 import '../providers/connection_providers.dart';
@@ -84,6 +85,9 @@ class _PairingScreenState extends ConsumerState<PairingScreen>
   final _portController = TextEditingController(text: '8787');
   final _tokenControllers =
       List<TextEditingController>.generate(6, (_) => TextEditingController());
+  // TLS is off by default so plaintext LAN pairing behaves as it always has.
+  bool _manualTls = false;
+  final _pinController = TextEditingController();
   @override
   void initState() {
     super.initState();
@@ -95,6 +99,7 @@ class _PairingScreenState extends ConsumerState<PairingScreen>
     _camera.dispose();
     _hostController.dispose();
     _portController.dispose();
+    _pinController.dispose();
     for (final c in _tokenControllers) {
       c.dispose();
     }
@@ -218,6 +223,8 @@ class _PairingScreenState extends ConsumerState<PairingScreen>
       host: _hostController.text,
       portText: _portController.text,
       token: readManualToken(_tokenControllers),
+      tls: _manualTls,
+      pin: _pinController.text,
     );
     if (error != null) {
       if (mounted) setState(() => _errorMessage = error);
@@ -231,8 +238,13 @@ class _PairingScreenState extends ConsumerState<PairingScreen>
     final host = _hostController.text.trim();
     final port = int.parse(_portController.text.trim());
     final token = normalizeToken(readManualToken(_tokenControllers));
+    final pin = _pinController.text.trim();
     try {
-      await _saveAndEnter(host, port, false, token, 'Manual — $host');
+      // Manual entry is a first-class pairing path: it must be able to express
+      // everything the QR payload can, or a TLS-only bridge is unreachable
+      // without a camera (THE-191).
+      await _saveAndEnter(host, port, _manualTls, token, 'Manual — $host',
+          pin: pin.isEmpty ? null : pin);
     } finally {
       if (mounted) setState(() => _manualConnecting = false);
     }
@@ -248,13 +260,24 @@ class _PairingScreenState extends ConsumerState<PairingScreen>
     required String host,
     required String portText,
     required String token,
+    bool tls = false,
+    String pin = '',
   }) {
     final h = host.trim();
     final p = int.tryParse(portText.trim());
     final t = normalizeToken(token);
+    final pinText = pin.trim();
     if (h.isEmpty) return 'Enter a host (IP or hostname)';
     if (p == null || p <= 0 || p > 65535) return 'Enter a valid port (1–65535)';
     if (t.length < 32) return 'Enter the full pairing token (32+ characters)';
+    // A pin only ever applies to a wss:// handshake. Reject rather than
+    // silently drop it: a dropped pin looks like "wrong token" to the user.
+    if (pinText.isNotEmpty && !tls) {
+      return 'Turn on TLS to use a certificate pin';
+    }
+    if (pinText.isNotEmpty && parseFingerprint(pinText) == null) {
+      return 'Enter the certificate pin as 64 hex characters (colons optional)';
+    }
     return null;
   }
 
@@ -407,6 +430,8 @@ class _PairingScreenState extends ConsumerState<PairingScreen>
               keyboardType: TextInputType.number,
               decoration: const InputDecoration(labelText: 'Port'),
             ),
+            const SizedBox(height: 16),
+            _buildManualTls(c),
             const SizedBox(height: 24),
             Text('Pairing token',
                 style: TextStyle(fontSize: 13, color: c.textSecondary)),
@@ -479,6 +504,70 @@ class _PairingScreenState extends ConsumerState<PairingScreen>
     );
   }
 
+  /// TLS switch + optional SHA-256 pin for the manual path. The QR payload
+  /// already carries both; without this the manual path can only produce
+  /// `ws://` and cannot pin a self-signed bridge (THE-191).
+  Widget _buildManualTls(PiPalette c) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Use TLS (wss://)',
+                      style: TextStyle(fontSize: 13, color: c.text)),
+                  const SizedBox(height: 2),
+                  Text(
+                    _manualTls
+                        ? 'Encrypted. Required when serve runs with --tls-cert.'
+                        : 'Plaintext ws://. Turn on when serve runs with --tls-cert.',
+                    style: TextStyle(fontSize: 11, color: c.textMuted),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            MergeSemantics(
+              child: Semantics(
+                label: 'Use TLS (wss://)',
+                child: PiSwitch(
+                  value: _manualTls,
+                  onChanged: (value) => setState(() {
+                    _manualTls = value;
+                    // The pin has no meaning without TLS; clearing it keeps the
+                    // form from holding an invisible, unvalidatable value.
+                    if (!value) _pinController.clear();
+                    _errorMessage = null;
+                  }),
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (_manualTls) ...[
+          const SizedBox(height: 12),
+          TextField(
+            controller: _pinController,
+            autocorrect: false,
+            enableSuggestions: false,
+            style: TextStyle(fontFamily: PiFonts.mono, fontSize: 12),
+            decoration: const InputDecoration(
+              labelText: 'Certificate pin (optional)',
+              hintText: 'SHA-256 fingerprint',
+              helperText:
+                  'From the serve banner: “TLS certificate pin (SHA-256)”. '
+                  '64 hex characters; colons optional.',
+              helperMaxLines: 3,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildDiscoverTab(PiPalette c) {
     return Padding(
       padding: const EdgeInsets.all(16),
@@ -548,6 +637,8 @@ String? validateManualPairingEntry({
   required String host,
   required String portText,
   required String token,
+  bool tls = false,
+  String pin = '',
 }) =>
     _PairingScreenState.validateManualEntry(
-        host: host, portText: portText, token: token);
+        host: host, portText: portText, token: token, tls: tls, pin: pin);
