@@ -349,6 +349,64 @@ cd app && flutter test      # 313 tests, all passed
 Not yet re-run on the rc3 APK — the device row (SIGTERM `serve`, restart, expect
 `ready` and a new `device paired` line within ~20 s) belongs to THE-48.
 
+### Teardown after a failed pinned handshake — rc3 defect 1 (2026-12-05, THE-190)
+
+**Symptom.** Running the THE-48 wrong-pin case on device
+(`integration_test/tls_pinned_turn_test.dart`, correct host and pin replaced by
+a wrong pin), the handshake fails as it should (`CERTIFICATE_VERIFY_FAILED`,
+the pairing screen shows the right error), and then `RpcClient.disconnect()`
+never returns: the first run hung at teardown until the process was killed, and
+the gate had to bound the call with `.timeout` — still pending after 10 s.
+
+**Root cause.** `web_socket_channel` 3.0.3 builds every `IOWebSocketChannel` on a
+`StreamChannelController` (`adapter_web_socket_channel.dart`). When the upgrade
+fails, the error path completes `ready` with an error and closes the *local*
+sink; `connect()` throws at `await channel.ready` before it ever subscribes to
+`channel.stream`, so nothing is listening to the controller that backs the
+exposed sink and `sink.close()` returns a future that never completes. The
+pre-THE-192 `disconnect()` awaited that future, so teardown hung. The pinned
+`HttpClient` was also only closed inside `disconnect()`, so a caller that never
+got there leaked it.
+
+**Fix.** The half-open socket is now abandoned, never awaited:
+
+- `connect()`'s `catch` takes the channel into a local, nulls `_channel`, asks
+the sink to close fire-and-forget (`_abandon()` — bounded at 2 s and dropped),
+and force-closes the pinned `HttpClient` for that attempt.
+- `disconnect()` takes the channel, nulls the field, finalises state and closes
+the `HttpClient` *before* its awaits, then abandons the sink without awaiting
+it. Only an established subscription (`sub?.cancel()`) is still awaited, and
+bounded at 2 s.
+- A dial that finishes its upgrade after the caller moved on (leaving the
+pairing screen mid-dial, switching hosts) is recognised by a `_connectEpoch`
+and dropped: it can no longer flip `_isConnected` back to true or report a
+failure over a teardown the user started.
+- `dispose()` closes the pinned `HttpClient` too.
+
+**Automated coverage** — `app/test/core/connection/failed_handshake_test.dart`
+(4 tests):
+
+| Case | Asserts |
+|---|---|
+| refused upgrade against a real `HttpServer` (HTTP 400) | `connect()` reports `disconnected`; `disconnect()` < 500 ms |
+| rejected pinned handshake (fake channel: `ready` throws, `sink.close()` never completes) | `disconnect()` < 500 ms; the dead sink was still asked to close |
+| same client re-paired after a rejected handshake | the next `connect()` reaches `isConnected`, and its teardown is prompt |
+| `disconnect()` while the upgrade is still in flight | teardown < 500 ms; the late completion cannot come back as connected |
+
+The last test is the one that fails on the THE-192 code — 2002 ms, the full
+`_teardownTimeout`, on every mid-dial teardown (the first three pass there
+because the `catch` already nulls `_channel`).
+
+Verified 2026-12-05 on `main` after the fix:
+
+```bash
+cd app && flutter analyze   # No issues found!
+cd app && flutter test      # 317 tests, all passed
+```
+
+The device repro (wrong pin → error, then leave the pairing screen without a
+freeze) still belongs to THE-48's on-device pass.
+
 ### iOS device matrix — pre-flight only (2026-11-17)
 
 Nothing below has been executed. Xcode is installed and selected (THE-38 closed
