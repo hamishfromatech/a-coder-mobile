@@ -289,6 +289,75 @@ device record; the same upgrade without the headers wrote nothing. The empty
 registry the operator saw was **rc1**, which predates the fix. What is still
 unproven on hardware is the row list above, executed against rc3 on the phone.
 
+### On-device pass — 2026-12-05 (`v1.0.0-rc3`, bridge `0.80.223`)
+
+First pass to execute the rc3 rows against **real client code and the shipped
+APK** rather than the bridge alone. Two Android targets were used because the
+board's handset was not attached to this machine:
+
+| Target | What it is | What ran on it |
+|---|---|---|
+| Galaxy Tab S6 (`SM-T860`, Android 12 / API 32) | physical hardware, USB (the LAN speech box) — **screen locked, no credential** | headless `integration_test` only (no UI) |
+| `acoder_pixel_api35` emulator (Android 15 / API 35) | AVD on this Mac | the rc3 APK UI pass |
+
+Bridge: local CLI `feat/desktop-unified-release` @ `0.80.223` (contains
+`c2997793f`, the THE-125 `tool_execution_*` fix). Cert: throwaway self-signed
+with `subjectAltName = DNS:localhost, IP:127.0.0.1, IP:192.168.88.5`, so the
+device connects on a **matching** hostname — no mismatch override. Pin printed
+by `serve` equals the SHA-256 of the DER actually served (`openssl s_client`,
+3 consecutive reads): `f082a018…da48976`.
+
+Note: another local app (uvicorn) already owns `127.0.0.1:8787` on this Mac, so
+the plaintext leg of this pass ran on `:8788`. The TLS leg ran on `:8787`
+bound to `0.0.0.0`; LAN traffic reaches the bridge, loopback reaches the other
+app.
+
+| Check | Target | Result | Evidence |
+|---|---|---|---|
+| `wss://` upgrade with the pinned cert, via the app's real `RpcClient` | Tab S6 (hardware) | **PASS** | `integration_test/tls_pinned_turn_test.dart` connected; turn ran |
+| Wrong pin refused | Tab S6 (hardware) | **PASS** | `CERTIFICATE_VERIFY_FAILED: self signed certificate` — chain untrusted, so the pin was consulted (not vacuous) |
+| One complete turn | Tab S6 (hardware) | **PASS** | 62 events incl. `agent_start`, `message_update`×N, `tool_execution_start/update/end`, `turn_end`, `agent_end` |
+| One complete turn **with tool cards** | emulator, rc3 | **PASS** | `bash` card `Success / exit 0`, result card `the48-rc3-ok`, assistant reply |
+| Device appears in the registry | emulator, rc3 | **PASS** | `Android phone (034b)` (`mobile-034b37c0…`, platform `android`) in `serve/clients.json`; bridge log `device paired` |
+| **Remove** revokes durably | bridge wire (same headers the app sends) | **PASS** | record deleted → reconnect `HTTP 401`; log `rejected revoked device … (upgrade)` |
+| Interrupt a streaming turn | emulator, rc3 | **PASS** | count stopped at 88/300 on stop; composer returned to idle |
+| Resume in the same session | emulator, rc3 | **PASS** | follow-up `Now say the48-resumed` → reply `the48-resumed` |
+| Background → foreground | emulator, rc3 | **PASS** | returned to the same chat with full history (not the Pairing screen) |
+| Reconnect after the bridge restarts | emulator, rc3 | **FAIL** | bridge healthy on the same host/port/token; app still `Offline — will send when reconnected` after **2 min**, no re-pairing in the bridge log |
+| Nothing Phone 2a rows (Android 17) | handset | **not run** | `adb devices` has no handset; only the Tab S6 above |
+
+Commands:
+
+```bash
+# bridge (TLS leg)
+node --experimental-strip-types src/cli.ts serve --bind 0.0.0.0 --port 8787 \
+  --tls-cert <cert.pem> --tls-key <key.pem> --token <43-char> --cwd <dir>
+# on-device pinned turn (real hardware)
+cd app && flutter test integration_test/tls_pinned_turn_test.dart -d R52M910YT8D \
+  --dart-define=BRIDGE_HOST=192.168.88.5 --dart-define=BRIDGE_PORT=8787 \
+  --dart-define=BRIDGE_TOKEN=… --dart-define=BRIDGE_PIN=…
+# rc3 UI pass
+adb install -r acoder-mobile-1.0.0-rc3.apk   # sha256 3dc5107e…73c5 verified
+adb shell am start -n dev.acoder.mobile/.acoder_mobile.MainActivity
+```
+
+#### Defects found by this pass
+
+1. **`RpcClient.disconnect()` never returns after a failed pinned handshake.**
+   `connect()`'s catch leaves `_channel` set and never closes it; `disconnect()`
+   then `await`s `_channel.sink.close()` on a channel whose handshake failed.
+   Measured: still pending after **10 s** (had to be timed out), which is also
+   why the integration run hung at teardown. The failed `HttpClient` is only
+   closed in `disconnect()`, so it is leaked until then.
+2. **Manual pairing cannot express TLS.** `pairing_screen.dart` manual connect
+   calls `_saveAndEnter(host, port, **false**, token, …)` — `tls: false`, no
+   pin. Only the QR payload carries `tls` + `pin`. A user who types the host and
+   token against a TLS bridge gets a `ws://` URL and a confusing failure; the
+   `wss://` + pinning path is camera-only.
+3. **No reconnect after the bridge returns** (reproduces Known gap #2 above):
+   with the app foregrounded and the bridge restarted on the same
+   host/port/token, the app stayed offline for the full 2-minute window.
+
 ### iOS device matrix — pre-flight only (2026-11-17)
 
 Nothing below has been executed. Xcode is installed and selected (THE-38 closed
