@@ -195,7 +195,7 @@ below is the part that can be checked without Xcode.
 | Check | Result | Evidence / reason |
 |---|---|---|
 | QR pair | not run | The emulator has no camera for the terminal QR; pairing was exercised through the manual-entry path and the `SEED_HOST_*` debug seed. The scanner itself is covered by widget goldens only. |
-| TLS (`wss://`) pair with pinned cert | not run | Same as above; needs a real camera or a manual-entry pass. |
+| TLS (`wss://`) pair with pinned cert | not run | The **manual-entry** pass now exists (THE-191, 2026-12-05): the Manual tab can send `tls:true` + a pin, so this row no longer needs a camera. Still unexecuted — needs a build containing the fix and a `serve --tls-cert` bridge. |
 | Discovery list | not run | The emulator's NAT does not forward the host's mDNS (`_a-coder._tcp`), so the list cannot populate from this AVD. Needs a physical device on the LAN. |
 | Streaming 10-min turn, screen off/on | not run | Needs a live model turn against the bridge; no provider was configured for this run. |
 | Wi-Fi ↔ cellular switch | not run | The AVD has no cellular radio; airplane/Wi-Fi toggles do not exercise the reconnect-on-network-change row. |
@@ -215,6 +215,59 @@ below is the part that can be checked without Xcode.
    unbounded on paper. Needs a device-side debug pass.
 3. Background → foreground landed on the Pairing screen instead of resyncing;
    confirm on the 4 GB emulator profile and on a physical device.
+
+### Manual pairing over TLS — fixed 2026-12-05 (THE-191)
+
+Defect 2 of the 2026-12-05 on-device pass against `v1.0.0-rc3`: the Manual tab
+hard-coded `tls: false` and had no pin field (`_saveAndEnter(host, port, false,
+…, 'Manual — $host')`), so a TLS-only bridge was unreachable unless the user
+scanned a QR — which also meant no recovery path when the camera was denied or
+the code was damaged. `HostRegistry.wsUrl` therefore built `ws://host:port/rpc`
+and the connection failed with a message that said nothing about TLS.
+
+**What changed** (`app/lib/features/pairing/screens/pairing_screen.dart`):
+
+- The Manual tab has a **Use TLS (wss://)** switch, **off by default**, so
+  plaintext pairing still saves `tls: false` with no pin, exactly as before.
+- With it on, an optional **Certificate pin (optional)** field accepts the
+  SHA-256 fingerprint the serve banner prints, colon-separated or bare hex. It
+  is passed through `parseFingerprint` on save, which is the same normaliser
+  the QR path and `RpcClient`'s `badCertificateCallback` use.
+- `validateManualEntry` gains `tls`/`pin` arguments: a malformed pin is refused
+  with *"Enter the certificate pin as 64 hex characters (colons optional)"*,
+  and a pin entered with TLS off is refused rather than silently dropped.
+- Turning the switch off clears the pin, so the form never holds an invisible,
+  unvalidatable value.
+
+**Verification — 2026-12-05, macOS 27.2 (26B123), Flutter 3.47.5:**
+
+```bash
+cd app
+flutter analyze     # No issues found! (ran in 3.4s)
+flutter test        # +315: All tests passed!
+```
+
+New coverage in `app/test/features/pairing/pairing_test.dart` (10 tests in the
+file, 6 new):
+
+- validation: TLS off + empty pin is still valid; TLS on with or without a
+  well-formed pin is valid; a pin without TLS and a malformed pin are rejected;
+- widget: the manual form persists `tls: true` and the **normalised** pin (a
+  colon-separated uppercase pin lands as lowercase bare hex) and the saved host
+  builds `wss://192.168.1.10:8788/rpc`;
+- widget: the unchanged default still saves `tls: false`, no fingerprint, and
+  `ws://…/rpc`;
+- widget: a malformed pin shows the error and writes no host.
+
+The widget tests drive the real `PairingScreen` → `HostsNotifier` →
+`HostRegistry` path over `SharedPreferences.setMockInitialValues` plus an
+in-memory handler for `flutter_secure_storage`'s method channel. That handler
+is required, not cosmetic: with no platform implementation the reply never
+arrives under `flutter test`, so awaiting the token write parks the pairing
+flow on the spinner forever (see *Known gaps*).
+
+**Not covered:** no golden renders the manual form (see *Known gaps*), and the
+on-device row above is still unexecuted.
 
 ### Physical install — Nothing Phone 2a (reported 2026-11-26, operator)
 
@@ -347,6 +400,22 @@ should not fail on a missing `Info.plist` string:
   `if (state == _initial)`, which is an identity check today because
   `AppSettings` has no `operator ==`; if value equality is ever added, switch
   that guard to `identical(state, _initial)`.
+- Pairing manual-form goldens are misnamed: `pairing_manual_*` taps **Manual**
+  but pumps only 100 ms, which is shorter than the TabBarView animation, so the
+  frame captured is the **Scan QR** tab (confirmed by inspecting the PNG on
+  2026-12-05). The manual form is therefore covered only by widget tests
+  (`test/features/pairing/pairing_test.dart`); fixing the golden needs a
+  `pumpAndSettle` after the tab tap and a baseline regenerated on macOS 26.
+  Because the captured frame is the scan tab, THE-191's added TLS row does not
+  change these two baselines.
+- `flutter_secure_storage`'s channel (`plugins.it_nomads.com/flutter_secure_storage`)
+  has no handler under `flutter test`, and the unresolved reply **hangs** the
+  call rather than throwing: any widget test that reaches
+  `HostRegistry.saveHost` without a mock handler waits forever on the token
+  write. `_safeSecure`'s `catch` cannot help because nothing throws. Mock the
+  channel (as the pairing widget tests do) or add an injectable secure-storage
+  seam. This is a test-harness hazard, not a shipped-app defect — Android
+  Keystore and the iOS Keychain provide the implementation.
 - Pairing manual-form goldens emit a `MissingPluginException` during teardown
   because the scan tab instantiates `MobileScanner` without a platform impl
   in the test runner; the golden pixels are still produced and compared.
