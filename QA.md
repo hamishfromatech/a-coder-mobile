@@ -289,6 +289,66 @@ device record; the same upgrade without the headers wrote nothing. The empty
 registry the operator saw was **rc1**, which predates the fix. What is still
 unproven on hardware is the row list above, executed against rc3 on the phone.
 
+### Reconnect after the bridge restarts — rc3 defect 3 (2026-12-05, THE-192)
+
+**Symptom.** On the shipped `v1.0.0-rc3` APK, paired over
+`ws://192.168.88.5:8788`, a turn works, then killing `a-coder-cli serve` shows
+`Offline — will send when reconnected`. Restarting `serve` on the **same host,
+port, token and cwd**, with the app foregrounded, leaves the app offline for
+≥2 minutes: no `device paired` line in the new bridge's log, `/health` fine.
+The backoff chain is unbounded on paper, so this looked like a stuck timer.
+
+**Root cause.** The bridge's graceful-shutdown frame was treated as a terminal
+stop. `serve` on SIGINT/SIGTERM broadcasts
+`{"type":"bridge","event":"shutting_down"}` and flushes it before closing
+every socket with 1001 (`serve-command.ts` `shutdown()`, `ws-server.ts`
+`stop()`). `ConnectionManager.handleBridgeFrame` answered that by setting
+`_shuttingDown = true` — the same latch used for an app-initiated teardown —
+and calling `disconnect()`. Every retry path (`_scheduleReconnect`,
+`forceReconnectNow`, the `disconnected` handler, the handshake timer) returns
+early on `_shuttingDown`, and only `connect()` clears it. Since nothing called
+`connect()` again, the app never dialled the restarted bridge. `Retry` and
+app-resume were no-ops for the same reason.
+
+Two secondary stalls could keep `_connectFuture` non-null and freeze the whole
+chain even without the latch, which is why the fix covers them too:
+`RpcClient.connect()` awaited `channel.ready` with no bound (a sleeping laptop
+gives a SYN blackhole, so the OS TCP timeout of 75 s+ held both `_connecting`
+and `_connectFuture`), and `disconnect()` awaited `sink.close()` before
+clearing internal state.
+
+**Fix.**
+- `shutting_down` is now a *restart* signal, not a stop: the manager records
+  `_bridgeShuttingDown` (copy only), drops the socket, and arms a retry through
+  the normal backoff. `_shuttingDown` stays reserved for app-initiated
+  teardown. The reconnecting state carries `Bridge restarted — reconnecting…`,
+  which the chat banner renders instead of the generic `Reconnecting…`.
+- `RpcClient.connect()` bounds the upgrade at **10 s** (`_connectTimeout`) and
+  abandons the half-open channel without awaiting its close.
+- `RpcClient.disconnect()` finalises `_isConnected`/`_channel`/state first and
+  bounds both awaits at **2 s** (`_teardownTimeout`).
+- `forceReconnectNow()` replaces a pending backoff timer instead of returning
+  early, so resume after a backgrounded (timer-suspended) close retries at once.
+
+**Automated coverage** — `app/test/core/connection/reconnect_test.dart`
+(4 tests, all against the real `FakeBridgeServer` over loopback): dropped
+socket → reconnect; graceful `shutting_down` → reconnect (the exact repro,
+using the new `FakeBridgeServer.shutdownGracefully()`); `forceReconnectNow()`
+with a parked 15 s backoff; and a dial whose `ready` never completes, asserting
+it times out, closes the abandoned channel, and the chain still reaches `ready`.
+All four fail on the pre-fix code; the first two fail with exactly the reported
+`shuttingDown → disconnected` then no further state.
+
+Verified 2026-12-05 on `main` after the fix:
+
+```bash
+cd app && flutter analyze   # No issues found!
+cd app && flutter test      # 313 tests, all passed
+```
+
+Not yet re-run on the rc3 APK — the device row (SIGTERM `serve`, restart, expect
+`ready` and a new `device paired` line within ~20 s) belongs to THE-48.
+
 ### iOS device matrix — pre-flight only (2026-11-17)
 
 Nothing below has been executed. Xcode is installed and selected (THE-38 closed
