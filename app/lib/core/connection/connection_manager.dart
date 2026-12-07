@@ -29,6 +29,11 @@ const engineUnavailableMessages = {
   engineStartingMessage,
   engineBusyMessage,
 };
+/// Shown while the app retries a bridge that announced a graceful shutdown
+/// (`serve` on SIGINT/SIGTERM). Distinct from a dropped socket: the bridge is
+/// expected back, so the banner should say so rather than look like a failure.
+const bridgeRestartingMessage = 'Bridge restarted — reconnecting…';
+
 final _random = Random();
 
 class ConnectionManager {
@@ -40,6 +45,11 @@ class ConnectionManager {
   bool _isConnected = false;
   bool _shuttingDown = false;
   bool _terminalAuthFailure = false;
+
+  /// True between the bridge's `shutting_down` control frame and the next
+  /// successful handshake. Only affects copy/telemetry — never whether the
+  /// app retries.
+  bool _bridgeShuttingDown = false;
   Future<void>? _connectFuture;
   Future<void>? _resyncFuture;
   late StreamSubscription<ConnectionInfo> _stateSub;
@@ -111,13 +121,15 @@ class ConnectionManager {
 
   /// Force reconnect immediately (called on app resume, network change).
   /// No-op while the connection is healthy — tearing down a working
-  /// connection just to rebuild it drops in-flight turn state.
+  /// connection just to rebuild it drops in-flight turn state. A pending
+  /// backoff timer is replaced, never waited out: a backgrounded app does not
+  /// run its timers, so on resume the remaining delay is meaningless.
   void forceReconnectNow() {
     if (_shuttingDown || _terminalAuthFailure) return;
     if (_currentState.state == ConnectionState.ready || _isConnected) return;
-    if (_connectFuture != null || _reconnectTimer != null) return; // dedupe
+    if (_connectFuture != null) return; // a dial is already in flight
     _attempt = 0; // reset backoff
-    _scheduleReconnect(0);
+    _scheduleReconnect(0); // cancels any pending timer
   }
 
   /// Dedup entry points for app-lifecycle / connectivity events.
@@ -130,9 +142,14 @@ class ConnectionManager {
       case 'connected':
         break;
       case 'shutting_down':
+        // `serve` broadcasts this on SIGINT/SIGTERM (and flushes it before
+        // closing with 1001), then exits. That is a restart, not a permanent
+        // stop: latching the manager down here left the app offline forever
+        // after the bridge came back on the same host/port/token (THE-192).
+        _bridgeShuttingDown = true;
         _changeState(const ConnectionInfo(state: ConnectionState.shuttingDown));
-        _shuttingDown = true;
-        disconnect();
+        onError('Bridge is shutting down — will reconnect when it is back');
+        unawaited(_reconnectAfterBridgeShutdown());
         break;
       case 'engine_exited':
         onError('Engine exited (code ${frame.code}) — restarting...');
@@ -163,6 +180,7 @@ class ConnectionManager {
         break;
       case 'server_version':
         _attempt = 0;
+        _bridgeShuttingDown = false;
         _handshakeTimer?.cancel();
         _handshakeTimer = null;
         if (!_isConnected) {
@@ -210,6 +228,7 @@ class ConnectionManager {
         if (!_isConnected) {
           _isConnected = true;
           _attempt = 0;
+          _bridgeShuttingDown = false;
           await _resync();
         }
         _changeState(info);
@@ -235,7 +254,9 @@ class ConnectionManager {
             state: ConnectionState.reconnecting,
             reconnectAttempt: _attempt + 1,
             nextRetryIn: delay,
-            errorMessage: info.errorMessage,
+            errorMessage: _bridgeShuttingDown
+                ? bridgeRestartingMessage
+                : info.errorMessage,
           ));
           _scheduleReconnect(delay.inMilliseconds);
         } else {
@@ -246,6 +267,29 @@ class ConnectionManager {
         _changeState(info);
         break;
     }
+  }
+
+  /// Drop a socket whose bridge announced `shutting_down` and make sure a
+  /// retry is armed even if the close itself never produces a state change
+  /// (the server may have already torn the socket down).
+  Future<void> _reconnectAfterBridgeShutdown() async {
+    _handshakeTimer?.cancel();
+    _handshakeTimer = null;
+    try {
+      await client.disconnect();
+    } catch (_) {}
+    if (_shuttingDown || _terminalAuthFailure) return;
+    // `client.disconnect()` emits `disconnected`, which already scheduled a
+    // retry through the normal path; only fill in if it did not.
+    if (_reconnectTimer != null || _connectFuture != null) return;
+    final delay = Duration(milliseconds: backoffMs(_attempt));
+    _changeState(ConnectionInfo(
+      state: ConnectionState.reconnecting,
+      reconnectAttempt: _attempt + 1,
+      nextRetryIn: delay,
+      errorMessage: bridgeRestartingMessage,
+    ));
+    _scheduleReconnect(delay.inMilliseconds);
   }
 
   bool _isAuthError(String msg) {

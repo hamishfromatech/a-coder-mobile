@@ -172,11 +172,17 @@ void main() {
     expect(manager.currentState.errorMessage, contains('2'));
   });
 
-  test('shutting_down moves to shuttingDown and disconnects', () {
+  test('shutting_down moves to shuttingDown, then arms a retry (THE-192)',
+      () async {
     final manager = _manager();
     manager.handleBridgeFrame(
       const BridgeControlFrame(event: 'shutting_down'),
     );
     expect(manager.currentState.state, ConnectionState.shuttingDown);
+    // `serve` sends this frame on SIGINT/SIGTERM and then exits. It is a
+    // restart signal: the app must keep retrying, not latch itself offline
+    // until it is restarted by hand.
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(manager.currentState.state, ConnectionState.reconnecting);
   });
 }

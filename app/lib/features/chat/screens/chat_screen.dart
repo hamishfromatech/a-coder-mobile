@@ -22,6 +22,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../../core/connection/connection_manager.dart';
 import '../../../core/connection/connection_state.dart' as cs;
 import '../../../core/connection/rpc_client.dart' show CommandError;
 import '../../../core/protocol/events.dart' as proto;
@@ -203,8 +204,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
           else if (conn.connection.state == cs.ConnectionState.reconnecting)
             ConnectionBanner(
               type: BannerType.reconnecting,
-              message:
-                  'Reconnecting… (attempt ${conn.connection.reconnectAttempt})',
+              // A bridge restart is worth naming: the socket dropped because
+              // `serve` exited, not because the network failed.
+              message: conn.connection.errorMessage == bridgeRestartingMessage
+                  ? '$bridgeRestartingMessage (attempt '
+                      '${conn.connection.reconnectAttempt})'
+                  : 'Reconnecting… (attempt '
+                      '${conn.connection.reconnectAttempt})',
             )
           else if (conn.connection.state == cs.ConnectionState.shuttingDown)
             const ConnectionBanner(
