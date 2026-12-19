@@ -391,7 +391,7 @@ branch `main`).
   (added 2026-11-03 after both new jobs passed on `main` at `e56fed2`).
 - Public-repo Actions minutes on standard runners are free, so the macOS 10×
   private-repo multiplier no longer applies.
-- **`LICENSE` is MIT + A-Tech dual terms** (decided 2026-11-02T14:59:32Z), the
+- **`LICENSE` is MITNC-1.0 + A-Tech dual terms** (decided 2026-11-02T14:59:32Z), the
   same structure as `a-coder-cli`. `README.md` carries a short License section
   that defers to the full text (`LICENSE` is the authoritative copy).
 
